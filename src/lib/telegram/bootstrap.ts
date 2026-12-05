@@ -1,5 +1,6 @@
 import { getClient } from "./client";
 import { logger } from "@/lib/logger";
+import { loadWalIndex, mergeWalIndex } from "@/lib/storage/walIndex";
 import { ensureStorageChannel } from "./channelManager";
 import {
   loadIndexOutcome,
@@ -203,6 +204,14 @@ async function bootstrapTeleDriveInner(
   // CURRENT in-memory state at commit time. If orphan scan finds files
   // before the next commit, those files are included. If it finds them
   // after the next commit, they wait for the user's next action.
+  // WAL: índice paralelo publicado pelo headless em /_wal. O nativo vence em
+  // conflito; o WAL só acrescenta o que falta. Falha aqui é não-fatal.
+  const walFiles = await loadWalIndex(channelId);
+  if (walFiles.length) {
+    files = mergeWalIndex(files, walFiles);
+    logger.log("[bootstrap] WAL merged:", walFiles.length, "entradas");
+  }
+
   const { setFiles } = useFileStore.getState();
   setFiles(files);
   useFileStore.getState().setBootstrapComplete(true);
