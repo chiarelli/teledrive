@@ -62,6 +62,7 @@ export class IndexRetryExhaustedError extends Error {
 }
 
 import type { RemoteVaultMetadata, TeleFile } from "../types";
+import { stripWalEntries } from "./walIndex";
 import {
   writePendingMarker,
   clearPendingMarker,
@@ -1283,7 +1284,12 @@ export function enqueueSave(
   if (!isIndexReady()) {
     return Promise.reject(new IndexNotReadyError());
   }
-  return getIndexQueue(channelId).enqueue(state, options);
+  // Barreira final: o namespace /_wal guarda o índice paralelo publicado pelo
+  // headless. É estado interno do app e nunca deve entrar no índice nativo —
+  // se entrasse, apareceria como pasta do usuário e o próprio save a
+  // reproduziria a cada commit. Filtrar aqui cobre todos os caminhos de
+  // escrita (bootstrap, CRUD, upload, recovery) de uma só vez.
+  return getIndexQueue(channelId).enqueue(stripWalEntries(state), options);
 }
 
 /**

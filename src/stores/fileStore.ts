@@ -3,6 +3,7 @@ import { logger } from "@/lib/logger";
 import { TeleFile, UploadItem } from "../lib/types";
 import { normalizeFolderPath } from "../lib/utils";
 import { filterDeletedMessages } from "../lib/storage/tombstones";
+import { isWalPath } from "@/lib/storage/walIndex";
 import {
   saveCachedFilesSnapshot,
   syncSmallCacheFallback,
@@ -128,10 +129,15 @@ const getInitialFiles = (): TeleFile[] => {
     if (!cached) return [];
     const parsed = JSON.parse(cached);
     if (!Array.isArray(parsed)) return [];
-    return parsed.map((f) => ({
-      ...f,
-      folderPath: normalizeFolderPath(f.folderPath),
-    }));
+    // Descarta o namespace /_wal do cache: versões anteriores do patch
+    // mesclavam o índice paralelo do headless no store, e o cache local
+    // reproduzia a pasta após o rebuild mesmo já corrigido.
+    return parsed
+      .filter((f) => !isWalPath(f?.folderPath))
+      .map((f) => ({
+        ...f,
+        folderPath: normalizeFolderPath(f.folderPath),
+      }));
   } catch (err) {
     logger.warn("[fileStore] Failed to load cached files from localStorage:", err);
     return [];
