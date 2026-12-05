@@ -82,6 +82,7 @@ import { Trans, useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { retryIndexNow } from "@/lib/telegram/bootstrap";
 
+import { isWalPath } from "@/lib/storage/walIndex";
 // ---------------------------------------------------------------------------
 // Utility: human-readable file size (fast arithmetic loop, avoids Math.log)
 // ---------------------------------------------------------------------------
@@ -976,7 +977,11 @@ export function FileBrowser({ folderPath = "/", mode = "drive", searchQuery = ""
         // Recent / Starred / Archived / Search free of backup noise even
         // if the user stars or otherwise interacts with a backup entry.
         // See src/lib/backup/visibility.ts for the predicate.
-        .filter((file) => mode === "backups" || !isBackupItem(file)),
+        .filter((file) => mode === "backups" || !isBackupItem(file))
+        // O namespace /_wal guarda o índice paralelo do headless (objetos
+        // head-/base-/journal). É estado interno do app, não conteúdo do
+        // usuário: nunca deve aparecer em nenhuma view, nem em backups.
+        .filter((file) => !isWalPath(file.folderPath)),
     [files, mode],
   );
 

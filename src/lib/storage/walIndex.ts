@@ -1,37 +1,44 @@
 /**
- * wal-index.ts — leitura do índice em WAL publicado no canal.
+ * wal-index.ts — leitura do índice WAL publicado no canal.
  *
  * PROBLEMA QUE RESOLVE
  * O índice nativo do TeleDrive vive numa mensagem do Telegram dividida em
  * chunks. Cada save reescreve TODOS os chunks que mudaram: N sendMessage +
- * N deleteMessages + 1 pin. Acima de ~20 chunks (~680 arquivos) isso excede a
- * cota do Telegram (FLOOD_WAIT de ~280s) e o save NUNCA conclui — o custo
- * cresce com N². Resultado: acima de algumas centenas de arquivos, o índice
- * nativo deixa de ser gravável.
+ * N deleteMessages + 1 pin. Medido: acima de ~20 chunks (~680 arquivos) isso
+ * excede a cota do canal e o save nunca conclui (FLOOD_WAIT de ~280s).
  *
- * SOLUÇÃO (compatível: o índice nativo continua existindo)
- * O headless publica um índice paralelo em `/_wal` como arquivos COMUNS:
+ * Este arquivo lê um índice PARALELO, publicado em /_wal como arquivos comuns:
  *
- *   /_wal/head.json              ponteiro { base, journals }     ~200 B
- *   /_wal/base-<gen>.json.gz     snapshot completo               ~60 KB
- *   /_wal/j-<gen>-<seq>.ndjson.gz  delta (1 linha por arquivo)   ~200 B
+ *   /_wal/head-<ts>.json            ponteiro { base, journals }   ~200 B
+ *   /_wal/base-<gen>.json.gz        snapshot completo            ~60 KB
+ *   /_wal/j-<gen>-<seq>.ndjson.gz   delta, 1 linha por arquivo   ~200 B
  *
- * Cada commit custa 1 upload pequeno em vez de N reescritas de chunk.
- *
- * Este módulo lê esse índice e o MESCLA com o nativo. O nativo vence em
- * conflito de messageId (é o que a UI escreve); o WAL só ADICIONA o que
- * ainda não está no nativo.
- *
- * COMO APLICAR
- * Copie este arquivo para `src/lib/storage/walIndex.ts` e aplique o patch de
- * 2 linhas em `src/lib/telegram/bootstrap.ts` (ver PATCH.md).
+ * IMPORTANTE — POR QUE /_wal NÃO APARECE NA UI
+ * Os objetos do WAL são enviados com a legenda padrão do app
+ * (`teledrive_file:{folder:"/_wal"}`), o que faz o orphan scan do bootstrap
+ * recriá-los como pastas/arquivos normais do drive. Por isso todo ponto de
+ * entrada e saída do store passa por stripWalEntries(): as entradas do WAL
+ * servem só para LEITURA, nunca são publicadas de volta no índice nativo.
  */
 import { getClient } from "../telegram/client";
 import type { TeleFile } from "../types";
 
-/** Nome do arquivo-ponteiro dentro da pasta do WAL. */
-const WAL_FOLDER = "/_wal";
+/** Pasta reservada do WAL. Tudo nela é invisível para o usuário. */
+export const WAL_FOLDER = "/_wal";
 const WAL_HEAD_PREFIX = "head-";
+
+/** Verdadeiro se a entrada pertence ao namespace interno do WAL. */
+export function isWalPath(folderPath: string | undefined | null): boolean {
+  const p = String(folderPath || "");
+  return p === WAL_FOLDER || p.startsWith(`${WAL_FOLDER}/`);
+}
+
+/** Remove do array qualquer entrada do namespace /_wal. */
+export function stripWalEntries<T extends { folderPath?: string }>(files: T[]): T[] {
+  if (!Array.isArray(files)) return files;
+  if (!files.some((f) => isWalPath(f?.folderPath))) return files;
+  return files.filter((f) => !isWalPath(f?.folderPath));
+}
 
 interface WalHead {
   v: number;
@@ -43,7 +50,6 @@ interface WalHead {
 interface WalDoc {
   msgId: number;
   name: string;
-  text: string;
 }
 
 /** Baixa bytes de um documento já localizado no canal. */
@@ -54,7 +60,7 @@ async function fetchDocBytes(msg: any): Promise<Uint8Array | null> {
   return buf instanceof Uint8Array ? buf : new Uint8Array(buf as unknown as ArrayBuffer);
 }
 
-/** Descomprime gzip sem depender de APIs de browser (usa DecompressionStream). */
+/** Descomprime gzip. */
 async function gunzip(bytes: Uint8Array): Promise<Uint8Array> {
   if (typeof DecompressionStream === "undefined") {
     throw new Error("DecompressionStream indisponível neste runtime");
@@ -98,22 +104,29 @@ async function scanWalDocs(channelId: string): Promise<{
       const text: string = m.message || "";
       if (!text.includes(WAL_FOLDER)) continue;
 
-      porNome.set(name, { msgId: m.id, name, text });
-
-      if (name.startsWith(WAL_HEAD_PREFIX)) {
-        try {
-          const bytes = await fetchDocBytes(m);
-          if (bytes) heads.push(JSON.parse(dec.decode(bytes)) as WalHead);
-        } catch {
-          /* head ilegível: ignora este candidato */
-        }
-      }
+      porNome.set(name, { msgId: m.id, name });
     }
 
     const ids = (msgs as any[]).map((m) => Number(m.id)).filter((n) => n > 0);
     const next = Math.min(...ids);
     if (!Number.isFinite(next) || next === offsetId) break;
     offsetId = next;
+  }
+
+  // O head é lido só dos candidatos com prefixo — evita baixar base/journal.
+  for (const [name, doc] of porNome) {
+    if (!name.startsWith(WAL_HEAD_PREFIX)) continue;
+    try {
+      const client2 = getClient();
+      const peer2 = await client2.getEntity(channelId);
+      const msgs = await client2.getMessages(peer2, { ids: [doc.msgId] } as any);
+      const m = (msgs as any[])?.[0];
+      if (!m) continue;
+      const bytes = await fetchDocBytes(m);
+      if (bytes) heads.push(JSON.parse(dec.decode(bytes)) as WalHead);
+    } catch {
+      /* head ilegível: ignora este candidato */
+    }
   }
 
   heads.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
@@ -171,7 +184,8 @@ export async function loadWalIndex(channelId: string): Promise<TeleFile[]> {
       }
     }
 
-    return files;
+    // Nada do namespace interno pode escapar para o store.
+    return stripWalEntries(files);
   } catch (err) {
     // eslint-disable-next-line no-console
     console.warn("[walIndex] leitura do WAL falhou (não-fatal):", err);
@@ -184,12 +198,16 @@ export async function loadWalIndex(channelId: string): Promise<TeleFile[]> {
  * Regra: o nativo vence em conflito de messageId; o WAL só acrescenta o que
  * falta. Preserva a ORDEM do nativo para não reembaralhar os chunks (isso
  * forçaria um commit estrutural no próximo save).
+ *
+ * Entradas do namespace /_wal são descartadas dos dois lados.
  */
 export function mergeWalIndex(nativo: TeleFile[], wal: TeleFile[]): TeleFile[] {
-  if (!wal.length) return nativo;
+  const atual = stripWalEntries(Array.isArray(nativo) ? nativo : []);
+  const fontes = stripWalEntries(Array.isArray(wal) ? wal : []);
+  if (!fontes.length) return atual;
 
   const vistos = new Set<string>();
-  for (const f of nativo) {
+  for (const f of atual) {
     if (f.messageId) vistos.add(String(f.messageId));
     if (Array.isArray(f.segments)) {
       for (const s of f.segments) vistos.add(String(s.messageId));
@@ -198,7 +216,7 @@ export function mergeWalIndex(nativo: TeleFile[], wal: TeleFile[]): TeleFile[] {
   }
 
   const extras: TeleFile[] = [];
-  for (const f of wal) {
+  for (const f of fontes) {
     if (!f || typeof f !== "object") continue;
     if (f.messageId && vistos.has(String(f.messageId))) continue;
     const chave = `${f.folderPath}\u0000${f.name}`;
@@ -207,7 +225,7 @@ export function mergeWalIndex(nativo: TeleFile[], wal: TeleFile[]): TeleFile[] {
     extras.push(f);
   }
 
-  if (!extras.length) return nativo;
+  if (!extras.length) return atual;
   // acrescenta no fim: mantém a ordenação dos chunks existentes
-  return [...nativo, ...extras];
+  return [...atual, ...extras];
 }

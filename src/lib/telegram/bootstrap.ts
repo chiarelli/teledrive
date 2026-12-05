@@ -1,6 +1,6 @@
 import { getClient } from "./client";
 import { logger } from "@/lib/logger";
-import { loadWalIndex, mergeWalIndex } from "@/lib/storage/walIndex";
+import { loadWalIndex, mergeWalIndex, isWalPath } from "@/lib/storage/walIndex";
 import { ensureStorageChannel } from "./channelManager";
 import {
   loadIndexOutcome,
@@ -204,14 +204,19 @@ async function bootstrapTeleDriveInner(
   // CURRENT in-memory state at commit time. If orphan scan finds files
   // before the next commit, those files are included. If it finds them
   // after the next commit, they wait for the user's next action.
-  // WAL: índice paralelo publicado pelo headless em /_wal. O nativo vence em
-  // conflito; o WAL só acrescenta o que falta. Falha aqui é não-fatal.
-  const walFiles = await loadWalIndex(channelId);
-  if (walFiles.length) {
-    files = mergeWalIndex(files, walFiles);
-    logger.log("[bootstrap] WAL merged:", walFiles.length, "entradas");
-  }
-
+  // WAL: índice paralelo publicado pelo headless em /_wal.
+  //
+  // O merge acontece DEPOIS do replay e do setFiles, e apenas em memória:
+  //
+  //   * antes do saveIndex() — o replay gravaria o índice mesclado no índice
+  //     nativo. Com >20 chunks isso estoura a cota do canal e deixa chunks
+  //     órfãos para trás a cada boot (sintoma: mensagens teledrive_index
+  //     aparecendo sozinhas no canal).
+  //   * o WAL é somente-leitura: o índice nativo continua sendo a única
+  //     fonte de escrita, então as entradas extras nunca são persistidas
+  //     de volta e o namespace /_wal permanece invisível para o usuário.
+  //
+  // Falha de leitura do WAL é não-fatal: o app segue com o índice nativo.
   const { setFiles } = useFileStore.getState();
   setFiles(files);
   useFileStore.getState().setBootstrapComplete(true);
@@ -222,6 +227,25 @@ async function bootstrapTeleDriveInner(
     saveIndex(channelId, files).catch((err) => {
       logger.warn("[bootstrap] Pending local snapshot replay failed:", err);
     });
+  }
+
+  // Só agora, com o índice nativo já publicado, acrescenta o que o WAL
+  // conhece e o nativo não. Nada daqui é escrito de volta no Telegram.
+  try {
+    const walFiles = await loadWalIndex(channelId);
+    if (walFiles.length) {
+      const estadoAtual = useFileStore.getState().files;
+      const merged = mergeWalIndex(estadoAtual, walFiles);
+      const extras = merged.length - estadoAtual.length;
+      if (extras > 0) {
+        useFileStore.getState().setFiles(merged);
+        logger.log("[bootstrap] WAL merged:", extras, "entradas extras (somente leitura)");
+      } else {
+        logger.log("[bootstrap] WAL: nada a acrescentar (", walFiles.length, "entradas lidas )");
+      }
+    }
+  } catch (err) {
+    logger.warn("[bootstrap] WAL read failed (não-fatal):", err);
   }
 
   // If the index was lost *and* there is no local cache to fall back on,
@@ -387,6 +411,10 @@ async function bootstrapTeleDriveInner(
         } else {
           continue;
         }
+        // Os objetos do WAL usam a mesma legenda dos arquivos de usuário.
+        // Sem este filtro o scan os recria como pastas/arquivos normais e
+        // /_wal passa a aparecer na listagem do drive.
+        if (isWalPath(folderPath)) continue;
       } catch {
         // Corrupted or non-JSON metadata caption — do not inject unknown files
         continue;
