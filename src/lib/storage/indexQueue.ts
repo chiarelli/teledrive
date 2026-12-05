@@ -304,6 +304,16 @@ class ChannelQueue {
     };
   }
 
+  /** Um commit no índice nativo, ignorando o override. Ver commitToNativeIndex. */
+  async commitNativeOnce(state: TeleFile[]): Promise<void> {
+    await this.commitOnce(state);
+  }
+
+  /** Instala o escritor de produção (modo WAL). Ver setCommitOverride. */
+  setCommitImpl(impl: ((state: TeleFile[]) => Promise<void>) | null): void {
+    this.commitOverride = impl;
+  }
+
   /** Test-only seam so queue integrity can be tested without Telegram. */
   setCommitImplForTests(impl: ((state: TeleFile[]) => Promise<void>) | null): void {
     this.commitOverride = impl;
@@ -1336,6 +1346,38 @@ export function isChannelQueueRateLimited(channelId: string): boolean {
 }
 
 /** Test-only: inject a commit implementation for a channel. */
+/**
+ * Instala um escritor alternativo para o índice deste canal.
+ *
+ * Existe para o modo WAL (`walWriter.ts`): quando o índice nativo passa de
+ * ~20 chunks, cada commit estrutural estoura a cota do Telegram (FLOOD_WAIT
+ * de ~280s) e deixa chunks órfãos no canal. Com um override, o estado vai
+ * para `/_wal` em 2 uploads pequenos em vez de 2N+1 operações.
+ *
+ * Diferença para `setCommitImplForTests`: este é o gancho de produção e não
+ * é limpo entre testes. O IndexQueue continua responsável por enfileirar,
+ * deduplicar e retentar — só a escrita muda de destino.
+ */
+/**
+ * Executa UM commit no índice nativo, ignorando qualquer override ativo.
+ * Usado pelo modo WAL quando `WAL_MIRROR_NATIVE_EVERY` pede o espelho
+ * periódico: o override está instalado, então chamar `enqueue` voltaria para
+ * o próprio WAL (recursão infinita).
+ */
+export async function commitToNativeIndex(
+  channelId: string,
+  state: TeleFile[],
+): Promise<void> {
+  await getIndexQueue(channelId).commitNativeOnce(state);
+}
+
+export function setCommitOverride(
+  channelId: string,
+  impl: ((state: TeleFile[]) => Promise<void>) | null,
+): void {
+  getIndexQueue(channelId).setCommitImpl(impl);
+}
+
 export function setCommitImplForTests(
   channelId: string,
   impl: ((state: TeleFile[]) => Promise<void>) | null

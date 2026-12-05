@@ -176,11 +176,23 @@ export async function loadWalIndex(channelId: string): Promise<TeleFile[]> {
       const texto = dec.decode(await gunzip(raw));
       for (const linha of texto.split("\n")) {
         if (!linha.trim()) continue;
+        let obj: any;
         try {
-          files.push(JSON.parse(linha) as TeleFile);
+          obj = JSON.parse(linha);
         } catch {
-          /* linha corrompida: ignora */
+          continue; // linha corrompida: ignora
         }
+        // Linha de deleção: o journal é incremental, então remoção precisa
+        // ser explícita. Aplica sobre o que já foi acumulado.
+        if (obj && Array.isArray(obj._del)) {
+          const mortos = new Set(obj._del.map(String));
+          for (let k = files.length - 1; k >= 0; k--) {
+            const chave = String(files[k]?.id ?? `${files[k]?.folderPath}\u0000${files[k]?.name}`);
+            if (mortos.has(chave)) files.splice(k, 1);
+          }
+          continue;
+        }
+        if (obj && typeof obj === "object") files.push(obj as TeleFile);
       }
     }
 

@@ -1,6 +1,7 @@
 import { getClient } from "./client";
 import { logger } from "@/lib/logger";
 import { loadWalIndex, mergeWalIndex, isWalPath } from "@/lib/storage/walIndex";
+import { enableWalCommitMode } from "@/lib/storage/walWriter";
 import { ensureStorageChannel } from "./channelManager";
 import {
   loadIndexOutcome,
@@ -217,6 +218,16 @@ async function bootstrapTeleDriveInner(
   //     de volta e o namespace /_wal permanece invisível para o usuário.
   //
   // Falha de leitura do WAL é não-fatal: o app segue com o índice nativo.
+  //
+  // MODO WAL DE ESCRITA
+  // Antes de qualquer save (o replay abaixo, o manifest-merge e as ações do
+  // usuário), troca o escritor do índice: em vez de reescrever chunks de
+  // `teledrive_index`, publica 2 objetos pequenos em /_wal. Sem isso, o
+  // primeiro commit da sessão cai em `sendAllNew` (cache `known` vazio),
+  // reenvia todos os chunks e estoura a cota do Telegram — deixando chunks
+  // órfãos no canal a cada boot.
+  enableWalCommitMode(channelId);
+
   const { setFiles } = useFileStore.getState();
   setFiles(files);
   useFileStore.getState().setBootstrapComplete(true);
@@ -229,8 +240,8 @@ async function bootstrapTeleDriveInner(
     });
   }
 
-  // Só agora, com o índice nativo já publicado, acrescenta o que o WAL
-  // conhece e o nativo não. Nada daqui é escrito de volta no Telegram.
+  // Acrescenta o que o WAL conhece e o índice nativo não. Com o modo WAL de
+  // escrita ativo, este estado é a base do próximo delta.
   try {
     const walFiles = await loadWalIndex(channelId);
     if (walFiles.length) {
