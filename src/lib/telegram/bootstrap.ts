@@ -226,7 +226,7 @@ async function bootstrapTeleDriveInner(
   // primeiro commit da sessão cai em `sendAllNew` (cache `known` vazio),
   // reenvia todos os chunks e estoura a cota do Telegram — deixando chunks
   // órfãos no canal a cada boot.
-  enableWalCommitMode(channelId);
+  await enableWalCommitMode(channelId);
 
   const { setFiles } = useFileStore.getState();
   setFiles(files);

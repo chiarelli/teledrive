@@ -247,14 +247,22 @@ export async function commitToWal(channelId: string, state: TeleFile[]): Promise
  * Chamado no bootstrap, antes de qualquer save, para que os próprios saves
  * do bootstrap já não gerem chunks estruturais.
  */
-export function enableWalCommitMode(channelId: string): void {
-  // Import tardio: indexQueue importa walIndex, e evitamos ciclo na carga.
-  import("./indexQueue").then(({ setCommitOverride }) => {
+export async function enableWalCommitMode(channelId: string): Promise<void> {
+  // Precisa ser SÍNCRONO do ponto de vista de quem chama. A versão anterior
+  // fazia `import(...).then(...)` e retornava void: o `saveIndex` do replay
+  // rodava ANTES do override ser instalado e caía no índice nativo — era
+  // exatamente por isso que os `teledrive_index` continuavam aparecendo.
+  //
+  // Import tardio só para evitar ciclo na carga do módulo; o `await` garante
+  // que o override está ativo quando esta função retorna.
+  try {
+    const { setCommitOverride } = await import("./indexQueue");
     setCommitOverride(channelId, (state) => commitToWal(channelId, state));
     logger.log("[walWriter] modo WAL de escrita ATIVO");
-  }).catch((err) => {
+  } catch (err) {
     logger.warn("[walWriter] não foi possível ativar o modo WAL:", err);
-  });
+    throw err;
+  }
 }
 
 /** Reset de estado (logout). */
