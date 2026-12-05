@@ -74,6 +74,18 @@ async function gunzip(bytes: Uint8Array): Promise<Uint8Array> {
 const dec = new TextDecoder();
 
 /**
+ * Decodifica bytes de um objeto do WAL tolerando gzip e texto puro.
+ * O writer grava gzip; arquivos publicados por versões anteriores ou pelo
+ * headless antigo estão em texto puro. Ambos precisam ser legíveis.
+ */
+async function decodeTolerante(bytes: Uint8Array): Promise<string> {
+  if (bytes.length > 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    return dec.decode(await gunzip(bytes));
+  }
+  return dec.decode(bytes);
+}
+
+/**
  * Varre o canal procurando os objetos do WAL.
  * Retorna o head mais recente e os documentos indexados por nome.
  */
@@ -114,6 +126,11 @@ async function scanWalDocs(channelId: string): Promise<{
   }
 
   // O head é lido só dos candidatos com prefixo — evita baixar base/journal.
+  //
+  // ATENÇÃO: o head é gravado GZIPADO pelo writer. Um JSON.parse direto nos
+  // bytes falha com "incorrect header check" e o catch engolia o erro,
+  // deixando `heads` vazio — o que fazia genDoCanal() devolver 0 e todo boot
+  // recriar `base-1`. É por isso que bases duplicadas apareciam no canal.
   for (const [name, doc] of porNome) {
     if (!name.startsWith(WAL_HEAD_PREFIX)) continue;
     try {
@@ -123,7 +140,11 @@ async function scanWalDocs(channelId: string): Promise<{
       const m = (msgs as any[])?.[0];
       if (!m) continue;
       const bytes = await fetchDocBytes(m);
-      if (bytes) heads.push(JSON.parse(dec.decode(bytes)) as WalHead);
+      if (!bytes) continue;
+      // Tolerante: gzip (writer atual) ou texto puro (arquivos antigos).
+      const texto = await decodeTolerante(bytes);
+      const parsed = JSON.parse(texto) as WalHead;
+      if (parsed?.base?.nome) heads.push(parsed);
     } catch {
       /* head ilegível: ignora este candidato */
     }
