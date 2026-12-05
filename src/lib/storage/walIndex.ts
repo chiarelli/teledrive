@@ -40,7 +40,7 @@ export function stripWalEntries<T extends { folderPath?: string }>(files: T[]): 
   return files.filter((f) => !isWalPath(f?.folderPath));
 }
 
-interface WalHead {
+export interface WalHead {
   v: number;
   base: { nome: string; msgId: number; bytes: number; entradas: number };
   journals: { nome: string; msgId: number; linhas: number }[];
@@ -131,6 +131,19 @@ async function scanWalDocs(channelId: string): Promise<{
 
   heads.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   return { head: heads[0] ?? null, porNome };
+}
+
+/**
+ * Devolve apenas o head mais recente publicado no canal (sem baixar base nem
+ * journals). Usado pelo writer para continuar a numeração de geração.
+ */
+export async function loadWalHead(channelId: string): Promise<WalHead | null> {
+  try {
+    const { head } = await scanWalDocs(channelId);
+    return head;
+  } catch {
+    return null;
+  }
 }
 
 /**

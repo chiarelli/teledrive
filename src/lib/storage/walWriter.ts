@@ -80,6 +80,25 @@ function estadoDe(channelId: string): WalState {
   return s;
 }
 
+/**
+ * Lê o head já publicado no canal para continuar a numeração de geração.
+ *
+ * Sem isso, `gen` é puramente em memória e cada sessão recomeça em 0 — o que
+ * faz o primeiro commit de toda sessão criar outro `base-1.json.gz`, deixando
+ * bases órfãs acumulando no canal. O head é a fonte de verdade da numeração.
+ */
+async function genDoCanal(channelId: string): Promise<number> {
+  try {
+    const { loadWalHead } = await import("./walIndex");
+    const head = await loadWalHead(channelId);
+    if (!head?.base?.nome) return 0;
+    const m = /^base-(\d+)\.json\.gz$/.exec(head.base.nome);
+    return m ? Number(m[1]) : 0;
+  } catch {
+    return 0; // sem head legível: começa do zero
+  }
+}
+
 /** Gzip via CompressionStream. */
 async function gzip(texto: string): Promise<Uint8Array> {
   if (typeof CompressionStream === "undefined") {
@@ -195,6 +214,12 @@ async function publicarHead(channelId: string, st: WalState): Promise<void> {
 export async function commitToWal(channelId: string, state: TeleFile[]): Promise<void> {
   const files = stripWalEntries(state);
   const st = estadoDe(channelId);
+
+  // Primeiro commit da sessão: continua a numeração a partir do head do
+  // canal, para não recriar `base-1` a cada boot.
+  if (!st.base) {
+    st.gen = await genDoCanal(channelId);
+  }
 
   // Primeiro commit da sessão, ou compactação periódica: base completa.
   const precisaBase = !st.base || st.commitsDesdeBase >= WAL_MAX_JOURNALS;
