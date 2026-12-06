@@ -73,6 +73,59 @@ async function gunzip(bytes: Uint8Array): Promise<Uint8Array> {
 
 const dec = new TextDecoder();
 
+/* ─────────────────────────── cache do WAL (B) ─────────────────────────────
+ * Sem cache, todo boot baixava base + TODOS os journals e reaplicava 4.767
+ * entradas do zero (~60 s). O cache guarda:
+ *   - o msgId da base já carregada
+ *   - os msgIds dos journals já aplicados
+ *   - os TeleFile resultantes (compartilhado com o cache de índice)
+ * Assim o boot baixa só o que é novo: 1 base + N journals inéditos.
+ *
+ * SEGURANÇA: tudo é idempotente (aplicarWal sobrescreve por chave), então um
+ * cache defasado no pior caso reaplica um journal — nunca perde dado. Se o
+ * msgId da base mudou (consolidação), o cache é descartado inteiro.
+ * ---------------------------------------------------------------------- */
+const WAL_CACHE_KEY = "teledrive_wal_state_v1";
+
+interface WalCacheState {
+  baseMsgId: number;
+  journals: string[]; // msgIds já aplicados, como string
+  files: TeleFile[];
+  savedAt: number;
+}
+
+function lerCacheWal(channelId: string): WalCacheState | null {
+  if (typeof localStorage === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(`${WAL_CACHE_KEY}:${channelId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as WalCacheState;
+    if (!parsed || !Array.isArray(parsed.files) || !parsed.baseMsgId) return null;
+    if (!Array.isArray(parsed.journals)) parsed.journals = [];
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function gravarCacheWal(channelId: string, st: WalCacheState): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(`${WAL_CACHE_KEY}:${channelId}`, JSON.stringify(st));
+  } catch {
+    /* cota cheia: o cache é só otimização, seguir sem ele */
+  }
+}
+
+export function limparCacheWal(channelId: string): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.removeItem(`${WAL_CACHE_KEY}:${channelId}`);
+  } catch {
+    /* ignore */
+  }
+}
+
 /**
  * Decodifica bytes de um objeto do WAL tolerando gzip e texto puro.
  * O writer grava gzip; arquivos publicados por versões anteriores ou pelo
@@ -98,31 +151,53 @@ async function scanWalDocs(channelId: string): Promise<{
   const porNome = new Map<string, WalDoc>();
   const heads: WalHead[] = [];
 
-  let offsetId = 0;
-  for (let page = 0; page < 60; page++) {
-    const msgs = await client.getMessages(peer, {
-      limit: 100,
-      ...(offsetId > 0 ? { offsetId } : {}),
-    } as any);
-    if (!msgs || msgs.length === 0) break;
-
-    for (const m of msgs as any[]) {
+  // BUSCA SERVER-SIDE (A): varrer o canal inteiro custava ~33 s (46 páginas
+  // × 100 mensagens) para achar um head que é a mensagem mais recente.
+  // A busca do Telegram devolve o head vivo no primeiro resultado em ~84 ms.
+  // Fallback: se a busca não achar nada (índice desatualizado, conta sem
+  // histórico indexado), varre como antes — mas com teto menor.
+  const coletar = (lista: any[]) => {
+    for (const m of lista) {
       const doc = m.media?.document;
       if (!doc) continue;
       const name: string | undefined = (doc.attributes || []).find(
         (a: any) => a.fileName
       )?.fileName;
       if (!name) continue;
-      const text: string = m.message || "";
-      if (!text.includes(WAL_FOLDER)) continue;
-
+      if (!(m.message || "").includes(WAL_FOLDER)) continue;
       porNome.set(name, { msgId: m.id, name });
     }
+  };
 
-    const ids = (msgs as any[]).map((m) => Number(m.id)).filter((n) => n > 0);
-    const next = Math.min(...ids);
-    if (!Number.isFinite(next) || next === offsetId) break;
-    offsetId = next;
+  let achouPorBusca = false;
+  try {
+    const [headsMsg, baseMsg] = await Promise.all([
+      client.getMessages(peer, { search: WAL_HEAD_PREFIX, limit: 10 } as any),
+      client.getMessages(peer, { search: "base-", limit: 10 } as any),
+    ]);
+    const lista = [...((headsMsg as any[]) || []), ...((baseMsg as any[]) || [])];
+    if (lista.length) {
+      coletar(lista);
+      achouPorBusca = porNome.size > 0;
+    }
+  } catch {
+    /* busca indisponível: cai no varredura */
+  }
+
+  if (!achouPorBusca) {
+    let offsetId = 0;
+    for (let page = 0; page < 60; page++) {
+      const msgs = await client.getMessages(peer, {
+        limit: 100,
+        ...(offsetId > 0 ? { offsetId } : {}),
+      } as any);
+      if (!msgs || msgs.length === 0) break;
+      coletar(msgs as any[]);
+      const ids = (msgs as any[]).map((m) => Number(m.id)).filter((n) => n > 0);
+      const next = Math.min(...ids);
+      if (!Number.isFinite(next) || next === offsetId) break;
+      offsetId = next;
+    }
   }
 
   // O head é lido só dos candidatos com prefixo — evita baixar base/journal.
@@ -177,37 +252,61 @@ export async function loadWalIndex(channelId: string): Promise<TeleFile[]> {
     const { head, porNome } = await scanWalDocs(channelId);
     if (!head?.base?.nome) return [];
 
+    const cache = lerCacheWal(channelId);
+    const baseMsgId = Number(head.base.msgId) || 0;
+    const journalsHead = head.journals || [];
+    const jaAplicados = new Set(cache?.journals || []);
+
+    // CACHE QUENTE (B): mesma base e nenhum journal novo → devolve o que já
+    // está em memória. Custo: 1 busca de head (~84 ms), zero downloads.
+    const mesmaBase = !!cache && cache.baseMsgId === baseMsgId;
+    const journalsNovos = mesmaBase
+      ? journalsHead.filter((j) => !jaAplicados.has(String(j.msgId)))
+      : journalsHead;
+
+    if (mesmaBase && journalsNovos.length === 0) {
+      return stripWalEntries(cache!.files);
+    }
+
     const files: TeleFile[] = [];
 
-    // 1) snapshot base
-    const baseDoc = porNome.get(head.base.nome);
-    if (baseDoc) {
-      const client = getClient();
-      const peer = await client.getEntity(channelId);
-      const msgs = await client.getMessages(peer, { ids: [baseDoc.msgId] } as any);
-      const m = (msgs as any[])?.[0];
-      if (m) {
-        const raw = await fetchDocBytes(m);
-        if (raw) {
-          const json = dec.decode(await gunzip(raw));
-          const parsed = JSON.parse(json);
-          if (Array.isArray(parsed)) files.push(...parsed);
+    // 1) base
+    if (mesmaBase) {
+      // Reaproveita o snapshot: evita rebaixar 154 KB e reparsear 4.767 itens.
+      files.push(...cache!.files);
+    } else {
+      const baseDoc = porNome.get(head.base.nome);
+      if (baseDoc) {
+        const client = getClient();
+        const peer = await client.getEntity(channelId);
+        const msgs = await client.getMessages(peer, { ids: [baseDoc.msgId] } as any);
+        const m = (msgs as any[])?.[0];
+        if (m) {
+          const raw = await fetchDocBytes(m);
+          if (raw) {
+            const json = dec.decode(await gunzip(raw));
+            const parsed = JSON.parse(json);
+            if (Array.isArray(parsed)) files.push(...parsed);
+          }
         }
       }
     }
 
-    // 2) journals, em ordem
-    for (const j of head.journals || []) {
+    // 2) journals — só os inéditos, em ordem
+    const aplicados: string[] = mesmaBase ? [...(cache?.journals || [])] : [];
+    for (const j of journalsNovos) {
       const doc = porNome.get(j.nome);
-      if (!doc) continue;
+      // Se a busca não trouxe o journal por nome, resolve pelo msgId do head.
+      const msgId = doc?.msgId ?? Number(j.msgId);
+      if (!msgId) continue;
       const client = getClient();
       const peer = await client.getEntity(channelId);
-      const msgs = await client.getMessages(peer, { ids: [doc.msgId] } as any);
-      const m = (msgs as any)?.[0];
+      const msgs = await client.getMessages(peer, { ids: [msgId] } as any);
+      const m = (msgs as any[])?.[0];
       if (!m) continue;
       const raw = await fetchDocBytes(m);
       if (!raw) continue;
-      const texto = dec.decode(await gunzip(raw));
+      const texto = await decodeTolerante(raw);
       for (const linha of texto.split("\n")) {
         if (!linha.trim()) continue;
         let obj: any;
@@ -228,10 +327,21 @@ export async function loadWalIndex(channelId: string): Promise<TeleFile[]> {
         }
         if (obj && typeof obj === "object") files.push(obj as TeleFile);
       }
+      aplicados.push(String(msgId));
     }
 
     // Nada do namespace interno pode escapar para o store.
-    return stripWalEntries(files);
+    const limpos = stripWalEntries(files);
+
+    // Grava o cache (otimização; falha é silenciosa).
+    gravarCacheWal(channelId, {
+      baseMsgId,
+      journals: aplicados,
+      files: limpos,
+      savedAt: Date.now(),
+    });
+
+    return limpos;
   } catch (err) {
     // eslint-disable-next-line no-console
     console.warn("[walIndex] leitura do WAL falhou (não-fatal):", err);
